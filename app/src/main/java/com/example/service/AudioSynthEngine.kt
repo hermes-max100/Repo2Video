@@ -77,6 +77,14 @@ class AudioSynthEngine {
         }
     }
 
+    fun setMasterVolume(volume: Float) {
+        masterVolume = volume.coerceIn(0f, 1f)
+        val effectiveVol = if (isDucked) masterVolume * 0.22f else masterVolume
+        try {
+            audioTrack?.setVolume(effectiveVol)
+        } catch (_: Exception) {}
+    }
+
     fun setDucking(ducked: Boolean) {
         isDucked = ducked
         val vol = if (ducked) masterVolume * 0.22f else masterVolume

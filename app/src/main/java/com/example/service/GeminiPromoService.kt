@@ -7,14 +7,26 @@ import com.example.data.model.EmotionalPreset
 import com.example.data.model.NarrativeTemplate
 import com.example.data.model.PromoScene
 import com.example.data.model.SceneVisualType
+import com.example.data.model.ScriptVibePreset
+import com.example.data.model.ViralHookSuggestion
+import com.example.data.model.VoiceoverRewriteStyle
 import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -25,15 +37,47 @@ import java.util.UUID
 
 /**
  * Gemini AI service powered by Firebase AI Logic (`Firebase.ai`) and App Check.
- * Requires no client-side API key; uses `gemini-3.8-flash` with structured JSON schemas
- * (`Schema.obj(...)`) and streaming multi-turn Director Chat.
+ * Uses `gemini-4-hydrogen` (`ThinkingLevel.LOW`) as the primary model with automatic
+ * split-timeout failover (`25s` primary -> `35s` fallback) to `gemini-3.5-flash-lite`
+ * (`ThinkingLevel.MINIMAL`) on transient errors or timeouts.
  */
 class GeminiPromoService {
 
     companion object {
         private const val TAG = "GeminiPromoService"
-        const val DEFAULT_MODEL = "gemini-3.8-flash"
-        private const val INFERENCE_TIMEOUT_MS = 60_000L
+        const val PRIMARY_MODEL = "gemini-4-hydrogen"
+        const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
+        private const val PRIMARY_TIMEOUT_MS = 25_000L
+        private const val FALLBACK_TIMEOUT_MS = 35_000L
+
+        private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+        private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+        private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+            "unavailable",
+            "overloaded",
+            "high demand",
+            "resource exhausted",
+            "resource_exhausted",
+            "quota",
+            "rate limit",
+            "too many requests",
+            "deadline exceeded"
+        )
+
+        fun isTransientAiFailure(e: Exception): Boolean {
+            if (e is RequestTimeoutException || e is QuotaExceededException) {
+                return true
+            }
+            if (e is ServerException) {
+                val message = e.message.orEmpty().lowercase()
+                if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+                    return false
+                }
+                return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                    TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+            }
+            return false
+        }
     }
 
     private val brandSchema by lazy {
@@ -72,7 +116,7 @@ class GeminiPromoService {
                                 values = listOf("RAGE", "WHISPER", "CONFIDENT", "WARM", "DRAMATIC"),
                                 description = "Emotional vocal tone for this scene"
                             ),
-                            "durationSeconds" to Schema.double(description = "Scene duration in seconds (2.5 to 5.0)"),
+                            "durationSeconds" to Schema.double(description = "Scene duration in seconds (2.5 to 6.0)"),
                             "visualType" to Schema.enumeration(
                                 values = listOf(
                                     "HOOK_FRUSTRATION",
@@ -109,59 +153,154 @@ class GeminiPromoService {
         )
     }
 
-    private val brandDiscoveryModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = DEFAULT_MODEL,
-            generationConfig = generationConfig {
-                temperature = 0.3f
-                responseMimeType = "application/json"
-                responseSchema = brandSchema
-            },
-            systemInstruction = content {
-                text(
-                    "You are an expert brand designer and technical marketer for developer tools. " +
-                        "Analyze the provided repository URL, codebase metadata, or product description " +
-                        "and extract a crisp, cohesive brand profile."
+    private val viralHooksSchema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "hooks" to Schema.array(
+                    items = Schema.obj(
+                        properties = mapOf(
+                            "headline" to Schema.string(description = "Bold 3-6 word on-screen hook headline"),
+                            "voiceoverLine" to Schema.string(description = "Scroll-stopping opening spoken line (10-18 words)"),
+                            "angleTag" to Schema.string(description = "Short 1-2 word strategy tag like PAIN POINT or CURIOSITY"),
+                            "emotionalPreset" to Schema.enumeration(
+                                values = listOf("RAGE", "WHISPER", "CONFIDENT", "WARM", "DRAMATIC"),
+                                description = "Best vocal delivery preset for this hook"
+                            )
+                        )
+                    ),
+                    description = "Exactly 3 distinct high-converting opening hooks"
                 )
-            }
+            )
         )
     }
 
-    private val scriptGeneratorModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = DEFAULT_MODEL,
-            generationConfig = generationConfig {
-                temperature = 0.4f
-                responseMimeType = "application/json"
-                responseSchema = scriptSchema
-            },
-            systemInstruction = content {
-                text(
-                    "You are an award-winning promotional video director producing high-converting " +
-                        "developer product launch storyboards. Match emotional presets (RAGE, WHISPER, " +
-                        "CONFIDENT, WARM, DRAMATIC) and visual types to the narrative arc."
-                )
-            }
-        )
+    private val brandSystemInstruction: Content by lazy {
+        content {
+            text(
+                "You are an expert brand designer and technical marketer for developer tools and digital products. " +
+                    "Analyze the provided repository URL, codebase metadata, or product description " +
+                    "and extract a crisp, cohesive brand profile."
+            )
+        }
     }
 
-    private val directorChatModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = DEFAULT_MODEL,
-            generationConfig = generationConfig {
-                temperature = 0.7f
-            },
-            systemInstruction = content {
-                text(
-                    "You are Gemini Director inside DevDirector Studio. You help developers craft " +
-                        "high-converting promo videos for their codebases: rewriting voiceovers with " +
-                        "emotional presets (Rage, Whisper, Confident, Warm, Dramatic), tuning 2-4s " +
-                        "scene pacing, adapting 16:9 Landscape & 9:16 Portrait layouts, and recommending " +
-                        "transitions (Metallic Swoosh, Spring Wipe, Velocity Slide) and voice actors " +
-                        "(Matilda, Rachel, Daniel, Josh, Adam). Keep responses concise, actionable, and punchy."
-                )
+    private val scriptSystemInstruction: Content by lazy {
+        content {
+            text(
+                "You are an award-winning promotional video director producing high-converting " +
+                    "launch storyboards. Match emotional presets (RAGE, WHISPER, CONFIDENT, WARM, DRAMATIC) " +
+                    "and visual types to the narrative arc. Keep voiceovers natural, vivid, and rhythmic."
+            )
+        }
+    }
+
+    private val directorSystemInstruction: Content by lazy {
+        content {
+            text(
+                "You are Gemini Director inside DevDirector Studio. You help creators craft " +
+                    "high-converting promo videos: rewriting voiceovers with emotional presets " +
+                    "(Rage, Whisper, Confident, Warm, Dramatic), tuning scene pacing, adapting 16:9 " +
+                    "Landscape & 9:16 Portrait layouts, and recommending transitions and voice actors " +
+                    "(Matilda, Rachel, Daniel, Josh, Adam). Keep responses concise, actionable, and punchy."
+            )
+        }
+    }
+
+    private fun createStructuredModel(
+        modelName: String,
+        level: ThinkingLevel,
+        schema: Schema,
+        temperatureValue: Float,
+        maxTokens: Int,
+        instruction: Content
+    ): GenerativeModel = Firebase.ai.generativeModel(
+        modelName = modelName,
+        generationConfig = generationConfig {
+            temperature = temperatureValue
+            responseMimeType = "application/json"
+            responseSchema = schema
+            maxOutputTokens = maxTokens
+            thinkingConfig = thinkingConfig {
+                thinkingLevel = level
             }
-        )
+        },
+        systemInstruction = instruction
+    )
+
+    private fun createTextModel(
+        modelName: String,
+        level: ThinkingLevel,
+        temperatureValue: Float,
+        instruction: Content
+    ): GenerativeModel = Firebase.ai.generativeModel(
+        modelName = modelName,
+        generationConfig = generationConfig {
+            temperature = temperatureValue
+            thinkingConfig = thinkingConfig {
+                thinkingLevel = level
+            }
+        },
+        systemInstruction = instruction
+    )
+
+    private val primaryBrandModel by lazy {
+        createStructuredModel(PRIMARY_MODEL, ThinkingLevel.LOW, brandSchema, 0.3f, 4096, brandSystemInstruction)
+    }
+    private val fallbackBrandModel by lazy {
+        createStructuredModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, brandSchema, 0.3f, 4096, brandSystemInstruction)
+    }
+
+    private val primaryScriptModel by lazy {
+        createStructuredModel(PRIMARY_MODEL, ThinkingLevel.LOW, scriptSchema, 0.45f, 8192, scriptSystemInstruction)
+    }
+    private val fallbackScriptModel by lazy {
+        createStructuredModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, scriptSchema, 0.45f, 8192, scriptSystemInstruction)
+    }
+
+    private val primaryHooksModel by lazy {
+        createStructuredModel(PRIMARY_MODEL, ThinkingLevel.LOW, viralHooksSchema, 0.65f, 4096, scriptSystemInstruction)
+    }
+    private val fallbackHooksModel by lazy {
+        createStructuredModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, viralHooksSchema, 0.65f, 4096, scriptSystemInstruction)
+    }
+
+    private val primaryDirectorModel by lazy {
+        createTextModel(PRIMARY_MODEL, ThinkingLevel.LOW, 0.7f, directorSystemInstruction)
+    }
+    private val fallbackDirectorModel by lazy {
+        createTextModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, 0.7f, directorSystemInstruction)
+    }
+
+    private suspend fun <T> runWithFallback(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        try {
+            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Primary model ($PRIMARY_MODEL) timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over to $FALLBACK_MODEL", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) {
+                throw e
+            }
+            Log.w(TAG, "Primary model ($PRIMARY_MODEL) hit transient error; failing over to $FALLBACK_MODEL", e)
+        }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+    }
+
+    private suspend fun streamToString(model: GenerativeModel, prompt: String): String {
+        val buffer = StringBuilder()
+        model.generateContentStream(prompt).collect { chunk ->
+            val delta = chunk.text
+            if (!delta.isNullOrEmpty()) {
+                buffer.append(delta)
+            }
+        }
+        return buffer.toString()
     }
 
     /**
@@ -169,11 +308,10 @@ class GeminiPromoService {
      */
     suspend fun discoverBrand(repoInput: String): Result<BrandProfile> = withContext(Dispatchers.IO) {
         try {
-            val response = withTimeout(INFERENCE_TIMEOUT_MS) {
-                brandDiscoveryModel.generateContent("Analyze this repository / codebase info:\n$repoInput")
+            val jsonString = runWithFallback(primaryBrandModel, fallbackBrandModel) { model ->
+                streamToString(model, "Analyze this repository / codebase info:\n$repoInput")
             }
-            val jsonString = response.text
-            if (jsonString.isNullOrBlank()) {
+            if (jsonString.isBlank()) {
                 return@withContext Result.failure(IllegalStateException("Gemini returned an empty brand profile."))
             }
 
@@ -214,7 +352,7 @@ class GeminiPromoService {
             )
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Brand discovery timed out", e)
-            Result.failure(Exception("Brand discovery timed out after 60 seconds. Please try again.", e))
+            Result.failure(Exception("Brand discovery timed out. Please try again.", e))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -230,73 +368,60 @@ class GeminiPromoService {
         brand: BrandProfile,
         template: NarrativeTemplate,
         durationSeconds: Int
+    ): Result<List<PromoScene>> = generateCustomPromoScript(
+        brand = brand,
+        topicPrompt = "",
+        template = template,
+        vibe = ScriptVibePreset.HIGH_ENERGY_LAUNCH,
+        durationSeconds = durationSeconds
+    )
+
+    /**
+     * Enhanced Script Generator: Crafts a custom scene-by-scene promo storyboard from a user's
+     * topic pitch, narrative arc, tone vibe, and target duration using `gemini-4-hydrogen`
+     * with automatic `gemini-3.5-flash-lite` failover.
+     */
+    suspend fun generateCustomPromoScript(
+        brand: BrandProfile,
+        topicPrompt: String,
+        template: NarrativeTemplate,
+        vibe: ScriptVibePreset,
+        durationSeconds: Int
     ): Result<List<PromoScene>> = withContext(Dispatchers.IO) {
         try {
             val sceneCount = when {
-                durationSeconds <= 30 -> 4
-                durationSeconds <= 60 -> 5
+                durationSeconds <= 20 -> 3
+                durationSeconds <= 35 -> 4
+                durationSeconds <= 50 -> 5
                 else -> 6
             }
+            val customBriefLine = if (topicPrompt.isNotBlank()) {
+                "Custom Video Topic / Focus: ${topicPrompt.trim()}"
+            } else {
+                "Focus on showcasing the flagship value proposition of ${brand.name}."
+            }
             val prompt = """
-                Generate a complete $durationSeconds-second promo storyboard ($sceneCount scenes, 2.5s to 4.5s each).
+                Generate a complete $durationSeconds-second promo video storyboard with exactly $sceneCount scenes.
+                $customBriefLine
                 Narrative Template: ${template.title} (${template.arc})
+                Creative Vibe: ${vibe.label} — ${vibe.promptGuidance}
                 Brand Name: ${brand.name}
                 Tagline: ${brand.tagline}
                 Description: ${brand.description}
                 Key Features: ${brand.keyFeatures.joinToString(", ")}
                 Tech Stack: ${brand.techStack.joinToString(", ")}
                 Target Audience: ${brand.targetAudience}
+                Make each voiceover crisp, rhythmic, and ready to be read aloud by a studio narrator.
             """.trimIndent()
 
-            val response = withTimeout(INFERENCE_TIMEOUT_MS) {
-                scriptGeneratorModel.generateContent(prompt)
+            val jsonString = runWithFallback(primaryScriptModel, fallbackScriptModel) { model ->
+                streamToString(model, prompt)
             }
-            val jsonString = response.text
-            if (jsonString.isNullOrBlank()) {
+            if (jsonString.isBlank()) {
                 return@withContext Result.failure(IllegalStateException("Gemini returned an empty script."))
             }
 
-            val scriptObj = JSONObject(jsonString)
-            val scenesArray = scriptObj.getJSONArray("scenes")
-            val resultScenes = buildList {
-                for (i in 0 until scenesArray.length()) {
-                    val sc = scenesArray.getJSONObject(i)
-                    val badges = buildList {
-                        val bArr = sc.optJSONArray("badgeTags")
-                        if (bArr != null) {
-                            for (j in 0 until bArr.length()) {
-                                val tag = bArr.optString(j).trim()
-                                if (tag.isNotEmpty()) add(tag)
-                            }
-                        }
-                    }
-                    val emotionRaw = sc.optString("emotionalPreset", "CONFIDENT")
-                    val visualRaw = sc.optString("visualType", "BROWSER_MOCKUP_3D")
-
-                    add(
-                        PromoScene(
-                            id = UUID.randomUUID().toString(),
-                            orderIndex = i,
-                            title = sc.optString("title", "Scene ${i + 1}"),
-                            subtitle = sc.optString("subtitle", ""),
-                            voiceover = sc.optString("voiceover", ""),
-                            emotionalPreset = enumValues<EmotionalPreset>()
-                                .firstOrNull { it.name == emotionRaw } ?: EmotionalPreset.CONFIDENT,
-                            durationSeconds = sc.optDouble("durationSeconds", 3.5).toFloat().coerceIn(2.0f, 8.0f),
-                            visualType = enumValues<SceneVisualType>()
-                                .firstOrNull { it.name == visualRaw } ?: SceneVisualType.BROWSER_MOCKUP_3D,
-                            accentTag = sc.optString("accentTag", "FEATURE"),
-                            codeSnippet = sc.optString("codeSnippet", "").takeIf { it.isNotBlank() && it != "null" },
-                            metricNumber = sc.optString("metricNumber", "").takeIf { it.isNotBlank() && it != "null" },
-                            metricLabel = sc.optString("metricLabel", "").takeIf { it.isNotBlank() && it != "null" },
-                            badgeTags = badges,
-                            ctaButtonText = sc.optString("ctaButtonText", "").takeIf { it.isNotBlank() && it != "null" },
-                            ctaUrl = sc.optString("ctaUrl", "").takeIf { it.isNotBlank() && it != "null" }
-                        )
-                    )
-                }
-            }
-
+            val resultScenes = parseScenesFromJson(jsonString)
             if (resultScenes.isEmpty()) {
                 Result.failure(IllegalStateException("Gemini generated zero scenes."))
             } else {
@@ -304,7 +429,7 @@ class GeminiPromoService {
             }
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Script generation timed out", e)
-            Result.failure(Exception("Script generation timed out after 60 seconds. Please try again.", e))
+            Result.failure(Exception("Script generation timed out. Please try again.", e))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -314,7 +439,87 @@ class GeminiPromoService {
     }
 
     /**
-     * AI Director streaming multi-turn chat via Firebase AI Logic (`generateContentStream` / `sendMessageStream`).
+     * Generates 3 scroll-stopping viral opening hook suggestions via structured JSON.
+     */
+    suspend fun generateViralHookSuggestions(
+        brand: BrandProfile,
+        topicPrompt: String,
+        vibe: ScriptVibePreset
+    ): Result<List<ViralHookSuggestion>> = withContext(Dispatchers.IO) {
+        try {
+            val focus = topicPrompt.trim().ifBlank { "${brand.name}: ${brand.tagline}" }
+            val prompt = """
+                Generate 3 distinct, scroll-stopping opening video hooks for:
+                Product / Topic: $focus
+                Target Audience: ${brand.targetAudience}
+                Key Features: ${brand.keyFeatures.joinToString(", ")}
+                Style / Vibe: ${vibe.label} (${vibe.promptGuidance})
+                Each hook must use a different psychological angle (e.g., Pain Point, Pattern Interrupt, Bold Proof).
+            """.trimIndent()
+
+            val jsonString = runWithFallback(primaryHooksModel, fallbackHooksModel) { model ->
+                streamToString(model, prompt)
+            }
+            if (jsonString.isBlank()) {
+                return@withContext Result.failure(IllegalStateException("Gemini returned empty hook suggestions."))
+            }
+
+            val hooks = parseHooksFromJson(jsonString)
+            if (hooks.isEmpty()) {
+                Result.failure(IllegalStateException("No hooks were returned."))
+            } else {
+                Result.success(hooks)
+            }
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Viral hook generation timed out", e)
+            Result.failure(Exception("Hook generation timed out. Please try again.", e))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Viral hook generation failed", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Rewrites a single scene's voiceover line in a chosen creative style using Gemini AI.
+     */
+    suspend fun rewriteSceneVoiceover(
+        brandName: String,
+        sceneTitle: String,
+        currentVoiceover: String,
+        style: VoiceoverRewriteStyle
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val prompt = """
+                Rewrite this single promo video voiceover line for "$brandName" (Scene: "$sceneTitle").
+                Original line: "$currentVoiceover"
+                Goal: ${style.instruction}
+                Return ONLY the rewritten spoken voiceover line with no quotes, labels, or explanations.
+            """.trimIndent()
+
+            val text = runWithFallback(primaryDirectorModel, fallbackDirectorModel) { model ->
+                streamToString(model, prompt)
+            }.trim().removeSurrounding("\"")
+
+            if (text.isBlank()) {
+                Result.failure(IllegalStateException("Gemini returned an empty rewrite."))
+            } else {
+                Result.success(text)
+            }
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Voiceover rewrite timed out", e)
+            Result.failure(Exception("Rewrite timed out. Please try again.", e))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Voiceover rewrite failed", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * AI Director streaming multi-turn chat via Firebase AI Logic with automatic failover.
      */
     fun chatWithDirectorStream(
         history: List<Pair<String, String>>,
@@ -343,9 +548,9 @@ class GeminiPromoService {
             }
         }
 
-        val chat = directorChatModel.startChat(history = chatHistory)
-        val accumulated = StringBuilder()
-        withTimeout(INFERENCE_TIMEOUT_MS) {
+        val finalReply = runWithFallback(primaryDirectorModel, fallbackDirectorModel) { model ->
+            val chat = model.startChat(history = chatHistory)
+            val accumulated = StringBuilder()
             chat.sendMessageStream(userMessage).collect { chunk ->
                 val delta = chunk.text.orEmpty()
                 if (delta.isNotEmpty()) {
@@ -353,8 +558,9 @@ class GeminiPromoService {
                     emit(accumulated.toString())
                 }
             }
+            accumulated.toString()
         }
-        if (accumulated.isBlank()) {
+        if (finalReply.isBlank()) {
             throw IllegalStateException("Gemini returned an empty response.")
         }
     }.flowOn(Dispatchers.IO)
@@ -379,7 +585,7 @@ class GeminiPromoService {
             }
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Director chat timed out", e)
-            Result.failure(Exception("Director response timed out after 60 seconds. Please try again.", e))
+            Result.failure(Exception("Director response timed out. Please try again.", e))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -389,7 +595,7 @@ class GeminiPromoService {
     }
 
     /**
-     * Generates a detailed Veo motion-direction shot prompt via Gemini 3.8 Flash.
+     * Generates a detailed motion-direction shot prompt via Gemini 4 Hydrogen (with Flash-Lite failover).
      */
     suspend fun generateVeoShotDirection(
         prompt: String,
@@ -397,25 +603,93 @@ class GeminiPromoService {
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
             val aspectString = if (format == AspectRatioFormat.LANDSCAPE_16_9) "16:9" else "9:16"
-            val response = withTimeout(INFERENCE_TIMEOUT_MS) {
-                directorChatModel.generateContent(
+            val text = runWithFallback(primaryDirectorModel, fallbackDirectorModel) { model ->
+                streamToString(
+                    model,
                     "Write a concise 1-sentence cinematic camera & motion directive ($aspectString) for: $prompt"
                 )
             }
-            val text = response.text
-            if (text.isNullOrBlank()) {
+            if (text.isBlank()) {
                 Result.failure(IllegalStateException("Gemini returned an empty motion directive."))
             } else {
                 Result.success(text.trim())
             }
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Motion directive generation timed out", e)
-            Result.failure(Exception("Motion directive timed out after 60 seconds.", e))
+            Result.failure(Exception("Motion directive timed out.", e))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Firebase AI motion directive failed", e)
             Result.failure(e)
+        }
+    }
+
+    internal fun parseScenesFromJson(jsonString: String): List<PromoScene> {
+        val scriptObj = JSONObject(jsonString)
+        val scenesArray = scriptObj.getJSONArray("scenes")
+        return buildList {
+            for (i in 0 until scenesArray.length()) {
+                val sc = scenesArray.getJSONObject(i)
+                val badges = buildList {
+                    val bArr = sc.optJSONArray("badgeTags")
+                    if (bArr != null) {
+                        for (j in 0 until bArr.length()) {
+                            val tag = bArr.optString(j).trim()
+                            if (tag.isNotEmpty()) add(tag)
+                        }
+                    }
+                }
+                val emotionRaw = sc.optString("emotionalPreset", "CONFIDENT")
+                val visualRaw = sc.optString("visualType", "BROWSER_MOCKUP_3D")
+
+                add(
+                    PromoScene(
+                        id = UUID.randomUUID().toString(),
+                        orderIndex = i,
+                        title = sc.optString("title", "Scene ${i + 1}"),
+                        subtitle = sc.optString("subtitle", ""),
+                        voiceover = sc.optString("voiceover", ""),
+                        emotionalPreset = enumValues<EmotionalPreset>()
+                            .firstOrNull { it.name == emotionRaw } ?: EmotionalPreset.CONFIDENT,
+                        durationSeconds = sc.optDouble("durationSeconds", 3.5).toFloat().coerceIn(2.0f, 8.0f),
+                        visualType = enumValues<SceneVisualType>()
+                            .firstOrNull { it.name == visualRaw } ?: SceneVisualType.BROWSER_MOCKUP_3D,
+                        accentTag = sc.optString("accentTag", "FEATURE"),
+                        codeSnippet = sc.optString("codeSnippet", "").takeIf { it.isNotBlank() && it != "null" },
+                        metricNumber = sc.optString("metricNumber", "").takeIf { it.isNotBlank() && it != "null" },
+                        metricLabel = sc.optString("metricLabel", "").takeIf { it.isNotBlank() && it != "null" },
+                        badgeTags = badges,
+                        ctaButtonText = sc.optString("ctaButtonText", "").takeIf { it.isNotBlank() && it != "null" },
+                        ctaUrl = sc.optString("ctaUrl", "").takeIf { it.isNotBlank() && it != "null" }
+                    )
+                )
+            }
+        }
+    }
+
+    internal fun parseHooksFromJson(jsonString: String): List<ViralHookSuggestion> {
+        val root = JSONObject(jsonString)
+        val arr = root.optJSONArray("hooks") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val headline = obj.optString("headline").trim()
+                val vo = obj.optString("voiceoverLine").trim()
+                if (headline.isBlank() || vo.isBlank()) continue
+                val angle = obj.optString("angleTag", "HOOK").trim().uppercase()
+                val emotionRaw = obj.optString("emotionalPreset", "RAGE")
+                val emotion = enumValues<EmotionalPreset>()
+                    .firstOrNull { it.name == emotionRaw } ?: EmotionalPreset.RAGE
+                add(
+                    ViralHookSuggestion(
+                        headline = headline,
+                        voiceoverLine = vo,
+                        angleTag = angle,
+                        emotionalPreset = emotion
+                    )
+                )
+            }
         }
     }
 }

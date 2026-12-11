@@ -58,20 +58,38 @@ import com.example.domain.usecase.SceneGeneratorUseCase
 import com.example.domain.usecase.ScriptwriterUseCase
 import com.example.util.UrlValidator
 import com.example.service.AudioSynthEngine
+import android.content.ContentValues
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import com.example.data.model.DownloadDestination
+import com.example.data.model.GeneratedAnimatedVideo
+import com.example.data.model.ImageToVideoUiState
+import com.example.data.model.ScriptGeneratorUiState
+import com.example.data.model.ScriptPacingCalculator
+import com.example.data.model.ScriptVibePreset
+import com.example.data.model.VideoAspectRatioOption
 import com.example.data.model.VideoDownloadResult
 import com.example.data.model.VideoDownloadState
 import com.example.data.model.VideoDownloadStatus
 import com.example.data.model.VideoQuality
+import com.example.data.model.ViralHookSuggestion
+import com.example.data.model.VoiceoverRewriteStyle
+import com.example.data.model.VoiceoverTuningConfig
 import com.example.domain.manager.LocalVideoDownloadManager
 import com.example.data.model.CloudPromoProject
 import com.example.service.FirebasePromoSync
+import com.example.service.GeminiInteractionsVideoService
 import com.example.service.GeminiPromoService
 import com.example.service.GoogleAuthState
 import com.example.service.GoogleOAuthService
 import com.example.service.GoogleUserProfile
 import com.example.service.VoiceoverManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 import com.example.service.XAiAuthState
 import com.example.service.XAiGrokService
 import com.example.service.XAiOAuthService
@@ -126,6 +144,7 @@ class PromoViewModel(application: Application) : AndroidViewModel(application) {
     val creativeDirectorEngine = AutonomousCreativeDirectorEngine(hardClaimsGate)
 
     private val geminiService = GeminiPromoService()
+    private val geminiInteractionsVideoService = GeminiInteractionsVideoService()
     private val xaiOAuthService = XAiOAuthService(application)
     private val xaiGrokService = XAiGrokService(xaiOAuthService)
     private val googleOAuthService = GoogleOAuthService(application)
@@ -330,6 +349,7 @@ class PromoViewModel(application: Application) : AndroidViewModel(application) {
             },
             onSpeechDone = { _ ->
                 audioSynthEngine.setDucking(false)
+                _auditioningActor.value = null
             },
             onSpeechDuration = { utteranceId, durationMs ->
                 // Scene duration synchronization if needed
@@ -586,6 +606,58 @@ class PromoViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _activeSceneIndex = MutableStateFlow(0)
     val activeSceneIndex: StateFlow<Int> = _activeSceneIndex.asStateFlow()
+
+    private val _timelineScrubPosition = MutableStateFlow(0f)
+    val timelineScrubPosition: StateFlow<Float> = _timelineScrubPosition.asStateFlow()
+
+    // Image-to-Video Animation (Gemini Interactions API - gemini-omni-1.2-flash)
+    private val _selectedPhotoUri = MutableStateFlow<Uri?>(null)
+    val selectedPhotoUri: StateFlow<Uri?> = _selectedPhotoUri.asStateFlow()
+
+    private val _imageToVideoPrompt = MutableStateFlow(
+        "Smooth cinematic camera dolly with subtle ambient studio lighting and depth"
+    )
+    val imageToVideoPrompt: StateFlow<String> = _imageToVideoPrompt.asStateFlow()
+
+    private val _imageToVideoAspectRatio = MutableStateFlow(VideoAspectRatioOption.LANDSCAPE_16_9)
+    val imageToVideoAspectRatio: StateFlow<VideoAspectRatioOption> = _imageToVideoAspectRatio.asStateFlow()
+
+    private val _imageToVideoState = MutableStateFlow<ImageToVideoUiState>(ImageToVideoUiState.Idle)
+    val imageToVideoState: StateFlow<ImageToVideoUiState> = _imageToVideoState.asStateFlow()
+
+    private val _activeAnimatedVideo = MutableStateFlow<GeneratedAnimatedVideo?>(null)
+    val activeAnimatedVideo: StateFlow<GeneratedAnimatedVideo?> = _activeAnimatedVideo.asStateFlow()
+
+    private var imageToVideoJob: Job? = null
+
+    // AI Script Generator Studio State
+    private val _scriptTopicPrompt = MutableStateFlow("")
+    val scriptTopicPrompt: StateFlow<String> = _scriptTopicPrompt.asStateFlow()
+
+    private val _scriptVibePreset = MutableStateFlow(ScriptVibePreset.HIGH_ENERGY_LAUNCH)
+    val scriptVibePreset: StateFlow<ScriptVibePreset> = _scriptVibePreset.asStateFlow()
+
+    private val _scriptGeneratorState = MutableStateFlow<ScriptGeneratorUiState>(ScriptGeneratorUiState.Idle)
+    val scriptGeneratorState: StateFlow<ScriptGeneratorUiState> = _scriptGeneratorState.asStateFlow()
+
+    private val _viralHooks = MutableStateFlow<List<ViralHookSuggestion>>(emptyList())
+    val viralHooks: StateFlow<List<ViralHookSuggestion>> = _viralHooks.asStateFlow()
+
+    private val _isGeneratingHooks = MutableStateFlow(false)
+    val isGeneratingHooks: StateFlow<Boolean> = _isGeneratingHooks.asStateFlow()
+
+    private val _rewritingSceneIndex = MutableStateFlow<Int?>(null)
+    val rewritingSceneIndex: StateFlow<Int?> = _rewritingSceneIndex.asStateFlow()
+
+    // Voiceover Selector & Audio Booth Tuning State
+    private val _voiceoverTuning = MutableStateFlow(VoiceoverTuningConfig())
+    val voiceoverTuning: StateFlow<VoiceoverTuningConfig> = _voiceoverTuning.asStateFlow()
+
+    private val _auditioningActor = MutableStateFlow<VoiceActor?>(null)
+    val auditioningActor: StateFlow<VoiceActor?> = _auditioningActor.asStateFlow()
+
+    private val _isMusicPreviewing = MutableStateFlow(false)
+    val isMusicPreviewing: StateFlow<Boolean> = _isMusicPreviewing.asStateFlow()
 
     // Async operations state
     private val _isScanning = MutableStateFlow(false)
@@ -1021,10 +1093,19 @@ class PromoViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAspectRatio(format: AspectRatioFormat) {
         _activeAspectRatio.value = format
+        if (format == AspectRatioFormat.LANDSCAPE_16_9 || format == AspectRatioFormat.PORTRAIT_9_16) {
+            _imageToVideoAspectRatio.value = VideoAspectRatioOption.fromAspectRatioFormat(format)
+        }
     }
 
     fun togglePlayback(playing: Boolean) {
         _isPlaying.value = playing
+        if (_activeAnimatedVideo.value != null) {
+            // Animated MP4 preview plays directly in VideoView with its own audio track
+            audioSynthEngine.stop()
+            voiceoverManager.stop()
+            return
+        }
         if (playing) {
             audioSynthEngine.startTrack(_musicTrack.value)
             speakActiveScene()
@@ -1035,24 +1116,202 @@ class PromoViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onSceneChanged(index: Int) {
-        _activeSceneIndex.value = index
-        if (_isPlaying.value) {
+        val currentScenes = _scenes.value
+        val clamped = if (currentScenes.isEmpty()) 0 else index.coerceIn(0, currentScenes.lastIndex)
+        _activeSceneIndex.value = clamped
+        if (currentScenes.isNotEmpty()) {
+            val totalDuration = currentScenes.sumOf { it.durationSeconds.toDouble() }.toFloat().coerceAtLeast(1f)
+            val elapsedBefore = currentScenes.take(clamped).sumOf { it.durationSeconds.toDouble() }.toFloat()
+            _timelineScrubPosition.value = (elapsedBefore / totalDuration).coerceIn(0f, 1f)
+        }
+        if (_isPlaying.value && _activeAnimatedVideo.value == null) {
             speakActiveScene()
+        }
+    }
+
+    fun seekTimeline(fraction: Float) {
+        val clampedFraction = fraction.coerceIn(0f, 1f)
+        _timelineScrubPosition.value = clampedFraction
+        val currentScenes = _scenes.value
+        if (currentScenes.isNotEmpty() && _activeAnimatedVideo.value == null) {
+            val totalDuration = currentScenes.sumOf { it.durationSeconds.toDouble() }.toFloat().coerceAtLeast(1f)
+            val targetTime = clampedFraction * totalDuration
+            var acc = 0f
+            var targetIndex = currentScenes.lastIndex
+            for (i in currentScenes.indices) {
+                acc += currentScenes[i].durationSeconds
+                if (targetTime <= acc) {
+                    targetIndex = i
+                    break
+                }
+            }
+            if (targetIndex != _activeSceneIndex.value) {
+                _activeSceneIndex.value = targetIndex
+                if (_isPlaying.value) {
+                    speakActiveScene()
+                }
+            }
+        }
+    }
+
+    fun stepPreviousScene() {
+        if (_activeAnimatedVideo.value != null) {
+            _timelineScrubPosition.value = 0f
+            return
+        }
+        val currentScenes = _scenes.value
+        if (currentScenes.isEmpty()) return
+        val prev = (_activeSceneIndex.value - 1).coerceAtLeast(0)
+        onSceneChanged(prev)
+    }
+
+    fun stepNextScene() {
+        if (_activeAnimatedVideo.value != null) {
+            _timelineScrubPosition.value = 1f
+            return
+        }
+        val currentScenes = _scenes.value
+        if (currentScenes.isEmpty()) return
+        val next = (_activeSceneIndex.value + 1).coerceAtMost(currentScenes.lastIndex)
+        onSceneChanged(next)
+    }
+
+    fun onPhotoSelected(uri: Uri?) {
+        _selectedPhotoUri.value = uri
+        if (uri != null && _imageToVideoState.value is ImageToVideoUiState.Error) {
+            _imageToVideoState.value = ImageToVideoUiState.Idle
+        }
+    }
+
+    fun updateImageToVideoPrompt(prompt: String) {
+        _imageToVideoPrompt.value = prompt
+    }
+
+    fun setImageToVideoAspectRatio(ratio: VideoAspectRatioOption) {
+        _imageToVideoAspectRatio.value = ratio
+        _activeAspectRatio.value = ratio.toAspectRatioFormat()
+    }
+
+    fun generateVideoFromPhoto() {
+        val photoUri = _selectedPhotoUri.value
+        if (photoUri == null) {
+            _imageToVideoState.value = ImageToVideoUiState.Error("Please upload a photo first.")
+            return
+        }
+
+        imageToVideoJob?.cancel()
+        val chosenRatio = _imageToVideoAspectRatio.value
+        val prompt = _imageToVideoPrompt.value
+
+        imageToVideoJob = viewModelScope.launch {
+            _imageToVideoState.value = ImageToVideoUiState.PreparingImage
+            val result = geminiInteractionsVideoService.animatePhotoToVideo(
+                context = getApplication(),
+                imageUri = photoUri,
+                prompt = prompt,
+                aspectRatio = chosenRatio,
+                onProgress = { interactionId, statusLabel, elapsedSeconds ->
+                    _imageToVideoState.value = ImageToVideoUiState.Generating(
+                        interactionId = interactionId,
+                        statusLabel = statusLabel,
+                        elapsedSeconds = elapsedSeconds
+                    )
+                }
+            )
+
+            result.onSuccess { generated ->
+                _activeAnimatedVideo.value = generated
+                _activeAspectRatio.value = generated.aspectRatio.toAspectRatioFormat()
+                _timelineScrubPosition.value = 0f
+                _isPlaying.value = true
+                audioSynthEngine.stop()
+                voiceoverManager.stop()
+                _imageToVideoState.value = ImageToVideoUiState.Success(generated)
+                _statusMessage.value = "Animated ${generated.aspectRatio.shortLabel} video ready in preview!"
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                val message = err.localizedMessage ?: "Failed to generate video via Gemini Interactions API."
+                _imageToVideoState.value = ImageToVideoUiState.Error(message)
+                _statusMessage.value = message
+            }
+        }
+    }
+
+    fun cancelPhotoVideoGeneration() {
+        imageToVideoJob?.cancel()
+        imageToVideoJob = null
+        if (_imageToVideoState.value is ImageToVideoUiState.Generating ||
+            _imageToVideoState.value is ImageToVideoUiState.PreparingImage
+        ) {
+            _imageToVideoState.value = ImageToVideoUiState.Idle
+        }
+    }
+
+    fun clearAnimatedVideo() {
+        _activeAnimatedVideo.value = null
+        _isPlaying.value = false
+        _timelineScrubPosition.value = 0f
+    }
+
+    fun saveAnimatedVideoToMovies(video: GeneratedAnimatedVideo) {
+        viewModelScope.launch {
+            val savedResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val sourceFile = File(video.localFilePath)
+                    if (!sourceFile.exists() || sourceFile.length() == 0L) {
+                        error("Generated video file is no longer in cache.")
+                    }
+                    val fileName = "DevDirector_Omni_${video.aspectRatio.shortLabel.replace(":", "x")}_${System.currentTimeMillis()}.mp4"
+                    val appContext = getApplication<Application>()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+                            put(MediaStore.Video.Media.MIME_TYPE, video.mimeType)
+                            put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/DevDirector")
+                            put(MediaStore.Video.Media.IS_PENDING, 1)
+                        }
+                        val resolver = appContext.contentResolver
+                        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                            ?: error("Could not create MediaStore entry.")
+                        resolver.openOutputStream(uri)?.use { out ->
+                            sourceFile.inputStream().use { input -> input.copyTo(out) }
+                        } ?: error("Unable to open output stream for MediaStore.")
+                        values.clear()
+                        values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                        resolver.update(uri, values, null, null)
+                        "Movies/DevDirector/$fileName"
+                    } else {
+                        val outDir = File(appContext.getExternalFilesDir(Environment.DIRECTORY_MOVIES), "DevDirector").apply { mkdirs() }
+                        val destFile = File(outDir, fileName)
+                        sourceFile.copyTo(destFile, overwrite = true)
+                        destFile.absolutePath
+                    }
+                }
+            }
+            savedResult.onSuccess { path ->
+                _statusMessage.value = "Saved animated MP4 to $path"
+            }.onFailure { err ->
+                _statusMessage.value = "Could not save animated video: ${err.localizedMessage ?: "Unknown error"}"
+            }
         }
     }
 
     private fun speakActiveScene() {
         val scene = _scenes.value.getOrNull(_activeSceneIndex.value) ?: return
+        val tuning = _voiceoverTuning.value
+        _auditioningActor.value = _voiceActor.value
         voiceoverManager.speak(
             text = scene.voiceover,
             voiceActor = _voiceActor.value,
             emotionalPreset = scene.emotionalPreset,
+            speedMultiplier = tuning.speedMultiplier,
+            pitchMultiplier = tuning.pitchMultiplier,
             onSynthesisState = { isElevenLabs, isGenerating ->
                 _isVoiceSynthesizing.value = isGenerating
                 if (isElevenLabs && isGenerating) {
-                    _statusMessage.value = "🎙️ ElevenLabs: Generating HD voice for ${_voiceActor.value.voiceName}..."
+                    _statusMessage.value = "ElevenLabs: Generating HD voice for ${_voiceActor.value.voiceName}..."
                 } else if (isElevenLabs && !isGenerating) {
-                    _statusMessage.value = "🎙️ Playing ElevenLabs voice (${_voiceActor.value.voiceName})"
+                    _statusMessage.value = "Playing ElevenLabs voice (${_voiceActor.value.voiceName})"
                 }
             }
         )
@@ -1063,15 +1322,19 @@ class PromoViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun auditionVoice(actor: VoiceActor, preset: EmotionalPreset) {
-        _statusMessage.value = "🎙️ ElevenLabs: Auditioning ${actor.voiceName}..."
+        val tuning = _voiceoverTuning.value
+        _auditioningActor.value = actor
+        _statusMessage.value = "Auditioning ${actor.voiceName} (${preset.label})..."
         voiceoverManager.speak(
             text = preset.sampleQuote,
             voiceActor = actor,
             emotionalPreset = preset,
+            speedMultiplier = tuning.speedMultiplier,
+            pitchMultiplier = tuning.pitchMultiplier,
             onSynthesisState = { isElevenLabs, isGenerating ->
                 _isVoiceSynthesizing.value = isGenerating
                 if (!isGenerating && isElevenLabs) {
-                    _statusMessage.value = "🎙️ ElevenLabs ${actor.voiceName} (${preset.label})"
+                    _statusMessage.value = "ElevenLabs ${actor.voiceName} (${preset.label})"
                 }
             }
         )
@@ -1079,18 +1342,232 @@ class PromoViewModel(application: Application) : AndroidViewModel(application) {
 
     fun speakSceneText(text: String, actor: VoiceActor, preset: EmotionalPreset) {
         if (text.isBlank()) return
-        _statusMessage.value = "🎙️ ElevenLabs: Synthesizing scene voiceover..."
+        val tuning = _voiceoverTuning.value
+        _auditioningActor.value = actor
+        _statusMessage.value = "Synthesizing scene voiceover..."
         voiceoverManager.speak(
             text = text,
             voiceActor = actor,
             emotionalPreset = preset,
+            speedMultiplier = tuning.speedMultiplier,
+            pitchMultiplier = tuning.pitchMultiplier,
             onSynthesisState = { isElevenLabs, isGenerating ->
                 _isVoiceSynthesizing.value = isGenerating
                 if (!isGenerating && isElevenLabs) {
-                    _statusMessage.value = "🎙️ Playing scene voiceover (${actor.voiceName})"
+                    _statusMessage.value = "Playing scene voiceover (${actor.voiceName})"
                 }
             }
         )
+    }
+
+    // --- Interactive AI Script Generator Studio & Voiceover Booth Actions ---
+
+    fun updateScriptTopicPrompt(topic: String) {
+        _scriptTopicPrompt.value = topic
+    }
+
+    fun setScriptVibePreset(vibe: ScriptVibePreset) {
+        _scriptVibePreset.value = vibe
+    }
+
+    fun generateCustomScript() {
+        val topic = _scriptTopicPrompt.value.trim()
+        val template = _narrativeTemplate.value
+        val vibe = _scriptVibePreset.value
+        val duration = _targetDurationSeconds.value
+
+        viewModelScope.launch {
+            _isGenerating.value = true
+            _scriptGeneratorState.value = ScriptGeneratorUiState.Generating(
+                "Writing ${duration}s ${vibe.label} script with Gemini 4 Hydrogen..."
+            )
+            _statusMessage.value = "Generating ${template.title} script..."
+
+            val result = geminiService.generateCustomPromoScript(
+                brand = _brandProfile.value,
+                topicPrompt = topic,
+                template = template,
+                vibe = vibe,
+                durationSeconds = duration
+            )
+
+            result.onSuccess { generatedScenes ->
+                val speed = _voiceoverTuning.value.speedMultiplier
+                val syncedScenes = generatedScenes.mapIndexed { idx, sc ->
+                    val autoDuration = ScriptPacingCalculator.estimateSceneDurationSeconds(sc.voiceover, speed)
+                    sc.copy(orderIndex = idx, durationSeconds = autoDuration)
+                }
+                _scenes.value = syncedScenes
+                _activeSceneIndex.value = 0
+                _timelineScrubPosition.value = 0f
+                _activeAnimatedVideo.value = null
+                _scriptGeneratorState.value = ScriptGeneratorUiState.Success(
+                    sceneCount = syncedScenes.size,
+                    summary = "${syncedScenes.size} scenes generated & timing synced (${template.title})"
+                )
+                _statusMessage.value = "Generated ${syncedScenes.size} promo scenes ready to preview!"
+                saveCurrentProject()
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                val msg = err.localizedMessage ?: "Failed to generate script."
+                _scriptGeneratorState.value = ScriptGeneratorUiState.Error(msg)
+                _statusMessage.value = "Script error: $msg"
+            }
+            _isGenerating.value = false
+        }
+    }
+
+    fun generateViralHooks() {
+        viewModelScope.launch {
+            _isGeneratingHooks.value = true
+            val result = geminiService.generateViralHookSuggestions(
+                brand = _brandProfile.value,
+                topicPrompt = _scriptTopicPrompt.value,
+                vibe = _scriptVibePreset.value
+            )
+            result.onSuccess { hooks ->
+                _viralHooks.value = hooks
+                _statusMessage.value = "Generated ${hooks.size} viral opening hooks!"
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                val msg = err.localizedMessage ?: "Failed to generate viral hooks."
+                _scriptGeneratorState.value = ScriptGeneratorUiState.Error(msg)
+                _statusMessage.value = msg
+            }
+            _isGeneratingHooks.value = false
+        }
+    }
+
+    fun applyViralHookToFirstScene(hook: ViralHookSuggestion) {
+        val current = _scenes.value.toMutableList()
+        val speed = _voiceoverTuning.value.speedMultiplier
+        val estimatedDur = ScriptPacingCalculator.estimateSceneDurationSeconds(hook.voiceoverLine, speed)
+        if (current.isEmpty()) {
+            current.add(
+                PromoScene(
+                    orderIndex = 0,
+                    title = hook.headline,
+                    subtitle = hook.angleTag,
+                    voiceover = hook.voiceoverLine,
+                    emotionalPreset = hook.emotionalPreset,
+                    durationSeconds = estimatedDur,
+                    visualType = SceneVisualType.HOOK_FRUSTRATION,
+                    accentTag = hook.angleTag
+                )
+            )
+        } else {
+            val first = current[0]
+            current[0] = first.copy(
+                title = hook.headline,
+                voiceover = hook.voiceoverLine,
+                emotionalPreset = hook.emotionalPreset,
+                durationSeconds = estimatedDur,
+                accentTag = hook.angleTag
+            )
+        }
+        _scenes.value = current
+        _activeSceneIndex.value = 0
+        _timelineScrubPosition.value = 0f
+        _statusMessage.value = "Applied '${hook.angleTag}' hook to Scene 1!"
+        saveCurrentProject()
+    }
+
+    fun rewriteSceneVoiceoverWithAi(sceneIndex: Int, style: VoiceoverRewriteStyle) {
+        val scene = _scenes.value.getOrNull(sceneIndex) ?: return
+        viewModelScope.launch {
+            _rewritingSceneIndex.value = sceneIndex
+            val result = geminiService.rewriteSceneVoiceover(
+                brandName = _brandProfile.value.name,
+                sceneTitle = scene.title,
+                currentVoiceover = scene.voiceover,
+                style = style
+            )
+            result.onSuccess { rewritten ->
+                val newDur = ScriptPacingCalculator.estimateSceneDurationSeconds(
+                    rewritten,
+                    _voiceoverTuning.value.speedMultiplier
+                )
+                updateScene(
+                    sceneIndex,
+                    scene.copy(voiceover = rewritten, durationSeconds = newDur)
+                )
+                _statusMessage.value = "Scene ${sceneIndex + 1} voiceover polished (${style.label})!"
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                val msg = err.localizedMessage ?: "Failed to rewrite scene voiceover."
+                _scriptGeneratorState.value = ScriptGeneratorUiState.Error(msg)
+                _statusMessage.value = msg
+            }
+            _rewritingSceneIndex.value = null
+        }
+    }
+
+    fun autoSyncSceneDurationsFromVoiceover() {
+        val current = _scenes.value
+        if (current.isEmpty()) return
+        val speed = _voiceoverTuning.value.speedMultiplier
+        val synced = current.mapIndexed { idx, scene ->
+            scene.copy(
+                orderIndex = idx,
+                durationSeconds = ScriptPacingCalculator.estimateSceneDurationSeconds(scene.voiceover, speed)
+            )
+        }
+        _scenes.value = synced
+        saveCurrentProject()
+        val total = synced.sumOf { it.durationSeconds.toDouble() }.toFloat()
+        _statusMessage.value = "Auto-synced ${synced.size} scene timings to %.1fs total!".format(total)
+    }
+
+    fun buildCopyableScriptTranscript(): String {
+        return ScriptPacingCalculator.formatFullTranscript(_brandProfile.value.name, _scenes.value)
+    }
+
+    fun setVoiceSpeed(speed: Float) {
+        _voiceoverTuning.value = _voiceoverTuning.value.copy(speedMultiplier = speed.coerceIn(0.75f, 1.4f))
+    }
+
+    fun setVoicePitch(pitch: Float) {
+        _voiceoverTuning.value = _voiceoverTuning.value.copy(pitchMultiplier = pitch.coerceIn(0.75f, 1.3f))
+    }
+
+    fun setPreviewEmotion(emotion: EmotionalPreset) {
+        _voiceoverTuning.value = _voiceoverTuning.value.copy(previewEmotion = emotion)
+    }
+
+    fun setMusicVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        _voiceoverTuning.value = _voiceoverTuning.value.copy(musicVolume = clamped)
+        audioSynthEngine.setMasterVolume(clamped)
+    }
+
+    fun toggleCaptionsEnabled() {
+        _voiceoverTuning.value = _voiceoverTuning.value.copy(
+            captionsEnabled = !_voiceoverTuning.value.captionsEnabled
+        )
+    }
+
+    fun toggleMusicPreview() {
+        if (_isMusicPreviewing.value) {
+            audioSynthEngine.stop()
+            _isMusicPreviewing.value = false
+        } else {
+            val track = _musicTrack.value
+            if (track == MusicTrackOption.NONE) {
+                _statusMessage.value = "Select a music track above to preview background audio."
+                return
+            }
+            audioSynthEngine.setMasterVolume(_voiceoverTuning.value.musicVolume)
+            audioSynthEngine.startTrack(track)
+            _isMusicPreviewing.value = true
+        }
+    }
+
+    fun stopAllVoiceAndMusicPreview() {
+        voiceoverManager.stop()
+        audioSynthEngine.stop()
+        _auditioningActor.value = null
+        _isMusicPreviewing.value = false
+        _isVoiceSynthesizing.value = false
     }
 
     fun updateScene(index: Int, updatedScene: PromoScene) {
@@ -1574,6 +2051,7 @@ class PromoViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        imageToVideoJob?.cancel()
         stopCloudSync()
         googleOAuthService.release()
         audioSynthEngine.stop()

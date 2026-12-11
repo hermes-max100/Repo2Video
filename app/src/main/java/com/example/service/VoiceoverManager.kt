@@ -87,13 +87,16 @@ class VoiceoverManager(
 
     /**
      * Speaks the given script using ElevenLabs HD Neural Voice if available,
-     * otherwise falls back smoothly to local TTS.
+     * otherwise falls back smoothly to local TTS. Applies optional user-tuned
+     * speed and pitch multipliers.
      */
     fun speak(
         text: String,
         voiceActor: VoiceActor,
         emotionalPreset: EmotionalPreset,
         utteranceId: String = "voiceover_${System.currentTimeMillis()}",
+        speedMultiplier: Float = 1.0f,
+        pitchMultiplier: Float = 1.0f,
         onSynthesisState: (isElevenLabs: Boolean, isGenerating: Boolean) -> Unit = { _, _ -> }
     ) {
         if (text.isBlank()) {
@@ -115,7 +118,12 @@ class VoiceoverManager(
                     val synthesisResult = result.getOrThrow()
                     onSynthesisState(true, false)
                     onSpeechDuration(utteranceId, synthesisResult.durationMs)
-                    playAudioFile(synthesisResult.file, utteranceId)
+                    playAudioFile(
+                        audioFile = synthesisResult.file,
+                        utteranceId = utteranceId,
+                        speedMultiplier = speedMultiplier,
+                        pitchMultiplier = pitchMultiplier
+                    )
                     return@launch
                 } else {
                     Log.w("VoiceoverManager", "ElevenLabs synthesis failed, falling back to TTS: ${result.exceptionOrNull()?.message}")
@@ -126,11 +134,23 @@ class VoiceoverManager(
             }
 
             // Fallback to local TTS
-            speakWithTts(text, voiceActor, emotionalPreset, utteranceId)
+            speakWithTts(
+                text = text,
+                voiceActor = voiceActor,
+                emotionalPreset = emotionalPreset,
+                utteranceId = utteranceId,
+                speedMultiplier = speedMultiplier,
+                pitchMultiplier = pitchMultiplier
+            )
         }
     }
 
-    private fun playAudioFile(audioFile: File, utteranceId: String) {
+    private fun playAudioFile(
+        audioFile: File,
+        utteranceId: String,
+        speedMultiplier: Float = 1.0f,
+        pitchMultiplier: Float = 1.0f
+    ) {
         try {
             mediaPlayer?.release()
             mediaPlayer = MediaPlayer().apply {
@@ -142,6 +162,14 @@ class VoiceoverManager(
                 )
                 setDataSource(audioFile.absolutePath)
                 setOnPreparedListener { mp ->
+                    try {
+                        val params = mp.playbackParams
+                        params.speed = speedMultiplier.coerceIn(0.65f, 1.6f)
+                        params.pitch = pitchMultiplier.coerceIn(0.65f, 1.5f)
+                        mp.playbackParams = params
+                    } catch (e: Exception) {
+                        Log.w("VoiceoverManager", "PlaybackParams not applied: ${e.message}")
+                    }
                     mp.start()
                     onSpeechStart(utteranceId)
                 }
@@ -167,12 +195,16 @@ class VoiceoverManager(
         text: String,
         voiceActor: VoiceActor,
         emotionalPreset: EmotionalPreset,
-        utteranceId: String
+        utteranceId: String,
+        speedMultiplier: Float = 1.0f,
+        pitchMultiplier: Float = 1.0f
     ) {
         val action: () -> Unit = {
             try {
-                val calculatedPitch = (voiceActor.basePitch * emotionalPreset.pitchMultiplier).coerceIn(0.5f, 2.0f)
-                val calculatedRate = (voiceActor.baseRate * emotionalPreset.rateMultiplier).coerceIn(0.5f, 2.0f)
+                val calculatedPitch = (voiceActor.basePitch * emotionalPreset.pitchMultiplier * pitchMultiplier)
+                    .coerceIn(0.5f, 2.0f)
+                val calculatedRate = (voiceActor.baseRate * emotionalPreset.rateMultiplier * speedMultiplier)
+                    .coerceIn(0.5f, 2.0f)
 
                 tts?.setPitch(calculatedPitch)
                 tts?.setSpeechRate(calculatedRate)

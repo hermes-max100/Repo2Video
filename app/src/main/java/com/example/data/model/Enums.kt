@@ -240,9 +240,9 @@ enum class AiEngine(
 ) {
     GEMINI(
         title = "Google Gemini",
-        modelName = "Gemini 2.5 Flash",
+        modelName = "Gemini 4 Hydrogen",
         badgeLabel = "Gemini AI",
-        description = "Multimodal reasoning & structured storyboards"
+        description = "Fast multimodal reasoning & structured storyboards"
     ),
     GROK(
         title = "xAI Grok",

@@ -65,7 +65,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.components.ImageToVideoAnimatorCard
+import com.example.ui.components.MainStudioWorkspaceCard
 import com.example.ui.components.ProjectImportDialog
+import com.example.ui.components.ScriptGeneratorCard
+import com.example.ui.components.StudioHubTab
+import com.example.ui.components.StudioHubTabBar
+import com.example.ui.components.VoiceoverSelectorCard
 import com.example.ui.components.WorkflowProgressCard
 import com.example.ui.components.WorkflowStep
 import androidx.compose.ui.Alignment
@@ -119,16 +126,44 @@ fun HomeScreen(
     onOpenGoogleOAuth: () -> Unit = {},
     onOpenAppearance: () -> Unit = {}
 ) {
-    val projects by viewModel.projects.collectAsState()
-    val currentProject by viewModel.currentProject.collectAsState()
-    val currentThemeMode by viewModel.currentThemeMode.collectAsState()
-    val xaiAuthState by viewModel.xaiAuthState.collectAsState()
+    val projects by viewModel.projects.collectAsStateWithLifecycle()
+    val currentProject by viewModel.currentProject.collectAsStateWithLifecycle()
+    val currentThemeMode by viewModel.currentThemeMode.collectAsStateWithLifecycle()
+    val brandProfile by viewModel.brandProfile.collectAsStateWithLifecycle()
+    val scenes by viewModel.scenes.collectAsStateWithLifecycle()
+    val activeSceneIndex by viewModel.activeSceneIndex.collectAsStateWithLifecycle()
+    val activeAspectRatio by viewModel.activeAspectRatio.collectAsStateWithLifecycle()
+    val isPlaying by viewModel.isPlaying.collectAsStateWithLifecycle()
+    val timelineScrubPosition by viewModel.timelineScrubPosition.collectAsStateWithLifecycle()
+    val voiceActor by viewModel.voiceActor.collectAsStateWithLifecycle()
+    val musicTrack by viewModel.musicTrack.collectAsStateWithLifecycle()
+    val narrativeTemplate by viewModel.narrativeTemplate.collectAsStateWithLifecycle()
+    val targetDurationSeconds by viewModel.targetDurationSeconds.collectAsStateWithLifecycle()
+    val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
+    val scriptTopicPrompt by viewModel.scriptTopicPrompt.collectAsStateWithLifecycle()
+    val scriptVibePreset by viewModel.scriptVibePreset.collectAsStateWithLifecycle()
+    val scriptGeneratorState by viewModel.scriptGeneratorState.collectAsStateWithLifecycle()
+    val viralHooks by viewModel.viralHooks.collectAsStateWithLifecycle()
+    val isGeneratingHooks by viewModel.isGeneratingHooks.collectAsStateWithLifecycle()
+    val rewritingSceneIndex by viewModel.rewritingSceneIndex.collectAsStateWithLifecycle()
+    val voiceoverTuning by viewModel.voiceoverTuning.collectAsStateWithLifecycle()
+    val auditioningActor by viewModel.auditioningActor.collectAsStateWithLifecycle()
+    val isMusicPreviewing by viewModel.isMusicPreviewing.collectAsStateWithLifecycle()
+    val isVoiceSynthesizing by viewModel.isVoiceSynthesizing.collectAsStateWithLifecycle()
+    val voiceSynthesisStage by viewModel.voiceSynthesisStageText.collectAsStateWithLifecycle()
+    val selectedPhotoUri by viewModel.selectedPhotoUri.collectAsStateWithLifecycle()
+    val imageToVideoPrompt by viewModel.imageToVideoPrompt.collectAsStateWithLifecycle()
+    val imageToVideoAspectRatio by viewModel.imageToVideoAspectRatio.collectAsStateWithLifecycle()
+    val imageToVideoState by viewModel.imageToVideoState.collectAsStateWithLifecycle()
+    val activeAnimatedVideo by viewModel.activeAnimatedVideo.collectAsStateWithLifecycle()
+    val xaiAuthState by viewModel.xaiAuthState.collectAsStateWithLifecycle()
     val isGrokConnected = xaiAuthState is com.example.service.XAiAuthState.Connected
-    val googleAuthState by viewModel.googleAuthState.collectAsState()
+    val googleAuthState by viewModel.googleAuthState.collectAsStateWithLifecycle()
     val isGoogleConnected = googleAuthState is com.example.service.GoogleAuthState.Authenticated
     val googleUser = (googleAuthState as? com.example.service.GoogleAuthState.Authenticated)?.user
 
     var showImportDialog by remember { mutableStateOf(false) }
+    var activeHubTab by remember { mutableStateOf(StudioHubTab.SCRIPT) }
 
     // Pulsing indicator animation for "Claude Code Active"
     val infiniteTransition = rememberInfiniteTransition(label = "pulse_transition")
@@ -447,135 +482,300 @@ fun HomeScreen(
                     .padding(horizontal = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                item {
-                    Spacer(modifier = Modifier.height(2.dp))
-                    // Workflow Progress Card
-                    WorkflowProgressCard(
-                        viewModel = viewModel,
-                        currentStep = WorkflowStep.IMPORT,
-                        onStepClick = { step ->
-                            when (step) {
-                                WorkflowStep.IMPORT -> showImportDialog = true
-                                WorkflowStep.NARRATIVE -> onNavigateToScanner()
-                                WorkflowStep.VOICEOVER, WorkflowStep.PREVIEW, WorkflowStep.EXPORT -> onNavigateToStudio()
-                            }
-                        }
-                    )
-                }
-
-                item {
-                    // Brand Discovery / Source Scanning Section
-                    SourceScanningCard(
-                        currentProject = currentProject,
-                        onScanClick = onNavigateToScanner
-                    )
-                }
-
-                item {
-                    // Settings Grid: Voice Actor & Narrative Cards
-                    SettingsGrid(
-                        currentProject = currentProject,
-                        onOpenSettings = onNavigateToStudio
-                    )
-                }
-
-                item {
-                    // Workspace Theme Appearance Settings
-                    WorkspaceThemeCard(
-                        currentThemeMode = currentThemeMode,
-                        onOpenAppearance = onOpenAppearance
-                    )
-                }
-
-                item {
-                    // Real-time Scene Builder / Render Preview
-                    RenderPreviewCard(onOpenStudio = onNavigateToStudio)
-                }
-
-                item {
-                    // Preflight Environment Status Card
-                    PreflightStatusCard(
-                        isGrokConnected = isGrokConnected,
-                        onOpenGrokOAuth = onOpenGrokOAuth,
-                        isGoogleConnected = isGoogleConnected,
-                        onOpenGoogleOAuth = onOpenGoogleOAuth
-                    )
-                }
-
-                item {
-                    // Promo Projects Header
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Promo Projects",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                val currentStatus = statusMessage
+                if (!currentStatus.isNullOrBlank()) {
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = PrimaryIndigo.copy(alpha = 0.16f),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, PrimaryLight.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("home_status_pill")
                         ) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = GlassBackground,
-                                border = androidx.compose.foundation.BorderStroke(1.dp, PrimaryIndigo),
-                                modifier = Modifier
-                                    .clickable { showImportDialog = true }
-                                    .testTag("promo_projects_import_button")
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Download,
-                                        contentDescription = "Import",
-                                        tint = AccentCyan,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Text(
-                                        text = "Import",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = AccentCyan
-                                    )
-                                }
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = GlassBackground,
-                                border = androidx.compose.foundation.BorderStroke(1.dp, GlassBorder)
-                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = AccentCyan,
+                                    modifier = Modifier.size(15.dp)
+                                )
                                 Text(
-                                    text = "${projects.size} ACTIVE",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = TextMuted,
-                                    letterSpacing = 1.sp,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    text = currentStatus,
+                                    fontSize = 12.sp,
+                                    color = Color.White,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
                     }
                 }
 
-                items(projects, key = { it.id }) { project ->
-                    ProjectCardItem(
-                        project = project,
-                        isSelected = currentProject?.id == project.id,
-                        onSelect = {
-                            viewModel.loadProject(project)
-                            onNavigateToStudio()
-                        },
-                        onDelete = {
-                            viewModel.deleteProject(project)
-                        }
+                item {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    // Main Promo Video Preview Area, Playback Controls & Multi-Track Timeline
+                    MainStudioWorkspaceCard(
+                        brandName = brandProfile.name,
+                        primaryColorHex = brandProfile.primaryColorHex,
+                        secondaryColorHex = brandProfile.secondaryColorHex,
+                        scenes = scenes,
+                        activeSceneIndex = activeSceneIndex,
+                        activeAspectRatio = activeAspectRatio,
+                        isPlaying = isPlaying,
+                        scrubPosition = timelineScrubPosition,
+                        voiceActor = voiceActor,
+                        musicTrack = musicTrack,
+                        activeAnimatedVideo = activeAnimatedVideo,
+                        captionsEnabled = voiceoverTuning.captionsEnabled,
+                        onToggleCaptions = { viewModel.toggleCaptionsEnabled() },
+                        onTogglePlayPause = { viewModel.togglePlayback(it) },
+                        onPreviousClick = { viewModel.stepPreviousScene() },
+                        onNextClick = { viewModel.stepNextScene() },
+                        onSeek = { viewModel.seekTimeline(it) },
+                        onSelectScene = { viewModel.onSceneChanged(it) },
+                        onSelectAspectRatio = { viewModel.setAspectRatio(it) },
+                        onClearAnimatedVideo = { viewModel.clearAnimatedVideo() },
+                        onOpenFullStudio = onNavigateToStudio,
+                        onQuickExport = onNavigateToExport
                     )
+                }
+
+                item {
+                    // Studio Hub Segmented Command Bar (Script • Voiceover • Animate • Projects)
+                    StudioHubTabBar(
+                        selectedTab = activeHubTab,
+                        onSelectTab = { activeHubTab = it }
+                    )
+                }
+
+                when (activeHubTab) {
+                    StudioHubTab.SCRIPT -> {
+                        item {
+                            ScriptGeneratorCard(
+                                brandName = brandProfile.name,
+                                topicPrompt = scriptTopicPrompt,
+                                selectedTemplate = narrativeTemplate,
+                                selectedVibe = scriptVibePreset,
+                                targetDurationSeconds = targetDurationSeconds,
+                                generatorState = scriptGeneratorState,
+                                viralHooks = viralHooks,
+                                isGeneratingHooks = isGeneratingHooks,
+                                scenes = scenes,
+                                activeSceneIndex = activeSceneIndex,
+                                voiceActor = voiceActor,
+                                rewritingSceneIndex = rewritingSceneIndex,
+                                onTopicPromptChange = { viewModel.updateScriptTopicPrompt(it) },
+                                onSelectTemplate = { viewModel.setNarrativeTemplate(it) },
+                                onSelectVibe = { viewModel.setScriptVibePreset(it) },
+                                onSelectDuration = { viewModel.setTargetDuration(it) },
+                                onGenerateScript = { viewModel.generateCustomScript() },
+                                onGenerateViralHooks = { viewModel.generateViralHooks() },
+                                onApplyViralHook = { viewModel.applyViralHookToFirstScene(it) },
+                                onSelectScene = { viewModel.onSceneChanged(it) },
+                                onUpdateSceneVoiceover = { idx, updatedVo ->
+                                    val target = scenes.getOrNull(idx)
+                                    if (target != null) {
+                                        viewModel.updateScene(idx, target.copy(voiceover = updatedVo))
+                                    }
+                                },
+                                onRewriteSceneVoiceover = { idx, style ->
+                                    viewModel.rewriteSceneVoiceoverWithAi(idx, style)
+                                },
+                                onSpeakScene = { scene ->
+                                    viewModel.speakSceneText(scene.voiceover, voiceActor, scene.emotionalPreset)
+                                },
+                                onAutoSyncTiming = { viewModel.autoSyncSceneDurationsFromVoiceover() },
+                                onBuildCopyTranscript = { viewModel.buildCopyableScriptTranscript() }
+                            )
+                        }
+                    }
+
+                    StudioHubTab.VOICEOVER -> {
+                        item {
+                            VoiceoverSelectorCard(
+                                selectedActor = voiceActor,
+                                auditioningActor = auditioningActor,
+                                tuning = voiceoverTuning,
+                                selectedMusicTrack = musicTrack,
+                                isMusicPreviewing = isMusicPreviewing,
+                                isElevenLabsConfigured = viewModel.isElevenLabsConfigured,
+                                isVoiceSynthesizing = isVoiceSynthesizing,
+                                voiceSynthesisStage = voiceSynthesisStage,
+                                sceneCount = scenes.size,
+                                onSelectActor = { viewModel.setVoiceActor(it) },
+                                onAuditionActor = { actor, preset -> viewModel.auditionVoice(actor, preset) },
+                                onSelectPreviewEmotion = { viewModel.setPreviewEmotion(it) },
+                                onSpeedChange = { viewModel.setVoiceSpeed(it) },
+                                onPitchChange = { viewModel.setVoicePitch(it) },
+                                onResetTuning = {
+                                    viewModel.setVoiceSpeed(1.0f)
+                                    viewModel.setVoicePitch(1.0f)
+                                },
+                                onSelectMusicTrack = { viewModel.setMusicTrack(it) },
+                                onMusicVolumeChange = { viewModel.setMusicVolume(it) },
+                                onToggleMusicPreview = { viewModel.toggleMusicPreview() },
+                                onStopAudio = { viewModel.stopAllVoiceAndMusicPreview() },
+                                onSynthesizeAllScenes = { viewModel.synthesizeAllScenesVoiceover() }
+                            )
+                        }
+                    }
+
+                    StudioHubTab.ANIMATE -> {
+                        item {
+                            // Animate Photo into Video (gemini-omni-1.2-flash via Interactions API)
+                            ImageToVideoAnimatorCard(
+                                selectedPhotoUri = selectedPhotoUri,
+                                prompt = imageToVideoPrompt,
+                                selectedAspectRatio = imageToVideoAspectRatio,
+                                uiState = imageToVideoState,
+                                onPhotoSelected = { viewModel.onPhotoSelected(it) },
+                                onPromptChange = { viewModel.updateImageToVideoPrompt(it) },
+                                onAspectRatioSelected = { viewModel.setImageToVideoAspectRatio(it) },
+                                onGenerateClick = { viewModel.generateVideoFromPhoto() },
+                                onCancelClick = { viewModel.cancelPhotoVideoGeneration() },
+                                onSaveVideoClick = { viewModel.saveAnimatedVideoToMovies(it) }
+                            )
+                        }
+                    }
+
+                    StudioHubTab.PROJECTS -> {
+                        item {
+                            // Workflow Progress Card
+                            WorkflowProgressCard(
+                                viewModel = viewModel,
+                                currentStep = WorkflowStep.IMPORT,
+                                onStepClick = { step ->
+                                    when (step) {
+                                        WorkflowStep.IMPORT -> showImportDialog = true
+                                        WorkflowStep.NARRATIVE -> activeHubTab = StudioHubTab.SCRIPT
+                                        WorkflowStep.VOICEOVER -> activeHubTab = StudioHubTab.VOICEOVER
+                                        WorkflowStep.PREVIEW -> onNavigateToStudio()
+                                        WorkflowStep.EXPORT -> onNavigateToExport()
+                                    }
+                                }
+                            )
+                        }
+
+                        item {
+                            // Brand Discovery / Source Scanning Section
+                            SourceScanningCard(
+                                currentProject = currentProject,
+                                onScanClick = onNavigateToScanner
+                            )
+                        }
+
+                        item {
+                            // Settings Grid: Voice Actor & Narrative Cards
+                            SettingsGrid(
+                                currentProject = currentProject,
+                                onOpenSettings = onNavigateToStudio
+                            )
+                        }
+
+                        item {
+                            // Workspace Theme Appearance Settings
+                            WorkspaceThemeCard(
+                                currentThemeMode = currentThemeMode,
+                                onOpenAppearance = onOpenAppearance
+                            )
+                        }
+
+                        item {
+                            // Real-time Scene Builder / Render Preview
+                            RenderPreviewCard(onOpenStudio = onNavigateToStudio)
+                        }
+
+                        item {
+                            // Preflight Environment Status Card
+                            PreflightStatusCard(
+                                isGrokConnected = isGrokConnected,
+                                onOpenGrokOAuth = onOpenGrokOAuth,
+                                isGoogleConnected = isGoogleConnected,
+                                onOpenGoogleOAuth = onOpenGoogleOAuth
+                            )
+                        }
+
+                        item {
+                            // Promo Projects Header
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Promo Projects",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = GlassBackground,
+                                        border = androidx.compose.foundation.BorderStroke(1.dp, PrimaryIndigo),
+                                        modifier = Modifier
+                                            .clickable { showImportDialog = true }
+                                            .testTag("promo_projects_import_button")
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Download,
+                                                contentDescription = "Import",
+                                                tint = AccentCyan,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = "Import",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = AccentCyan
+                                            )
+                                        }
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = GlassBackground,
+                                        border = androidx.compose.foundation.BorderStroke(1.dp, GlassBorder)
+                                    ) {
+                                        Text(
+                                            text = "${projects.size} ACTIVE",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = TextMuted,
+                                            letterSpacing = 1.sp,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        items(projects, key = { it.id }) { project ->
+                            ProjectCardItem(
+                                project = project,
+                                isSelected = currentProject?.id == project.id,
+                                onSelect = {
+                                    viewModel.loadProject(project)
+                                    onNavigateToStudio()
+                                },
+                                onDelete = {
+                                    viewModel.deleteProject(project)
+                                }
+                            )
+                        }
+                    }
                 }
 
                 item {
